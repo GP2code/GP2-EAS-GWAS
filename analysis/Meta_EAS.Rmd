@@ -1,0 +1,1286 @@
+---
+title: "Identification of novel GWAS genetic risk variants for Parkinson’s disease in East Asian populations"
+output: html_notebook
+---
+
+This is an [R Markdown](http://rmarkdown.rstudio.com) Notebook. When you execute code within the notebook, the results appear beneath the code. 
+
+Try executing this chunk by clicking the *Run* button within the chunk or by placing your cursor inside it and pressing *Ctrl+Shift+Enter*. 
+
+Getting Started
+
+Step1:Prepare GWAS data for metal analysis.
+Step 1.1:Prepare the GP2 EAS data for metal analysis.
+Load the necessary libraries.
+
+```{r}
+library(data.table)
+library(GenomicRanges)
+library(rtracklayer)
+library(ggplot2)
+library(readxl)
+library(ensembldb)
+library(locuszoomr)
+library(EnsDb.Hsapiens.v86)
+library(dplyr)
+library(tidyr)
+library(stringr)
+library(BSgenome.Hsapiens.UCSC.hg38)
+```
+```{r setup, include=FALSE}
+knitr::opts_knit$set(
+  root.dir = "/home/DATA/DATA_1/GP2_meta"
+)
+```
+
+```{r}
+## dataset: GP2_eas
+Gp2_plink <- read.delim("data/GP2_eas/plink/eas_plink_asso_NEW.txt.gz", header = TRUE)
+Gp2_plink$A2 <- Gp2_plink$OMITTED
+Gp2_plink$BETA <- log(Gp2_plink$OR)
+## removing strand-ambiguous SNPs (A/T and C/G)
+## syn_ID between the different datasets for metal analysis
+Gp2_plink$SYNC_ID  <- paste(Gp2_plink$X.CHROM, Gp2_plink$POS, 
+                            pmin(Gp2_plink$A2, Gp2_plink$A1),
+                            pmax(Gp2_plink$A2, Gp2_plink$A1),
+                            sep = ":")
+Gp2_plink_1 <- Gp2_plink %>%
+  dplyr::filter(!((A1=="A" & A2=="T") |
+             (A1=="T" & A2=="A") |
+             (A1=="C" & A2=="G") |
+             (A1=="G" & A2=="C")))
+Gp2_EAS=Gp2_plink_1 %>%
+  transmute(CHR  = X.CHROM,
+            BP   = POS, SNP  = SYNC_ID, 
+            A1   = A1,
+            A2   = A2,
+            BETA = BETA,
+            SE   = LOG.OR._SE,
+            P    = P) %>%   # remove allele-mismatch rows
+  arrange(CHR, BP)
+write.table(
+  Gp2_EAS,
+  file = "metal/data/step1/Gp2_EAS.txt",
+  sep = "\t",
+  quote = FALSE,
+  row.names = FALSE)
+```
+
+Step 1.2: Prepare the datasets from sg_GWAS for metal analysis: Liftover from hg19 to hg38 
+
+```{r}
+
+##dataset: sg_GWAS_data
+sg_GWAS <- read.delim("data/original/6724PDcases-24851controls-5843213snps-summary-stats-metaP-SE.txt", header = TRUE)
+##using UCSC chain file to lift from hg19 to hg38
+gr_hg19 <- GRanges(seqnames = paste0("chr", sg_GWAS$CHR),
+  ranges   = IRanges(start = sg_GWAS$BP, width = 1))
+mcols(gr_hg19)$SNP <- sg_GWAS$SNP  
+##download chain file
+chain_url  <- "https://hgdownload.soe.ucsc.edu/goldenPath/hg19/liftOver/hg19ToHg38.over.chain.gz"
+gz_file    <- "hg19ToHg38.over.chain.gz"
+download.file(chain_url, destfile = gz_file, mode = "wb")
+system(sprintf("gzip -d -f %s", gz_file))
+
+chain_file <- "data/liftover/ucsc/hg19ToHg38.over.chain"
+chain <- import.chain(chain_file)
+
+# LiftOver ucsc
+gr38_list <- liftOver(gr_hg19, chain)
+# keep uniquely mapped
+unique_map <- lengths(gr38_list) == 1
+sg_GWAS_lifted <- sg_GWAS[unique_map, ]
+gr38_unique <- unlist(gr38_list[unique_map], use.names = FALSE)
+sg_GWAS_lifted$CHR_hg38 <- gsub("^chr", "", as.character(seqnames(gr38_unique)))
+sg_GWAS_lifted$BP_hg38  <- start(gr38_unique)
+View(head(sg_GWAS_lifted))
+
+## keep only one SNP per hg38 position, keep the one with the smallest P value
+dt <- as.data.table(sg_GWAS_lifted)
+## make position ID
+dt[, POS_hg38 := paste(CHR_hg38, BP_hg38, sep = ":")]
+## check duplicated hg38 positions
+dup_pos <- dt[duplicated(POS_hg38) | duplicated(POS_hg38, fromLast = TRUE)]
+## how many duplicated rows / positions
+nrow(dup_pos)
+length(unique(dup_pos$POS_hg38))
+
+## view duplicated mappings
+View(dup_pos[order(CHR_hg38, BP_hg38)])
+## keep the strongest p-value:
+
+dt[, P := as.numeric(P)]
+setorder(dt, POS_hg38, P)
+sg_GWAS_lifted_filtered <- dt[, .SD[1], by = POS_hg38]
+View(sg_GWAS_lifted_filtered)
+colnames(sg_GWAS_lifted_filtered)
+## removing strand-ambiguous SNPs (A/T and C/G)
+sg_GWAS_lifted_filtered_1 <- sg_GWAS_lifted_filtered %>%
+  filter(!((A1 == "A" & A2 == "T") |
+             (A1 == "T" & A2 == "A") |
+             (A1 == "C" & A2 == "G") |
+             (A1 == "G" & A2 == "C")))
+## syn_ID between the different datasets for metal analysis
+sg_GWAS_lifted_filtered_1$SYNC_ID <- paste(sg_GWAS_lifted_filtered_1$CHR_hg38,
+                                           sg_GWAS_lifted_filtered_1$BP_hg38,
+                                          pmin(sg_GWAS_lifted_filtered_1$A2, sg_GWAS_lifted_filtered_1$A1),
+                                          pmax(sg_GWAS_lifted_filtered_1$A2, sg_GWAS_lifted_filtered_1$A1),sep = ":")
+colnames(sg_GWAS_lifted_filtered_1)
+sg_GWAS_hg38=sg_GWAS_lifted_filtered_1 %>%
+  transmute(CHR  = CHR_hg38,
+    BP   = BP_hg38, SNP  = SYNC_ID, 
+    A1   = A1,
+    A2   = A2,
+    BETA = BETA,
+    SE   = SE,
+    P    = P) %>%   # remove allele-mismatch rows
+  arrange(CHR, BP)
+View(head(sg_GWAS_hg38))
+write.table(
+  sg_GWAS_hg38,
+  file = "metal/data/step1/sg_GWAS_hg38.txt",
+  sep = "\t",
+  quote = FALSE,
+  row.names = FALSE)
+
+```
+
+Step 1.3. Prepare the datasets from TPMI and GP2 cross ancestry datasets for metal analysis: 
+
+```{r}
+TPMI=as.data.frame(fread("332.saige.txt.gz"))
+TPMI_filter=subset(TPMI,TPMI$QC != "FAIL")
+View(TPMI_filter)
+## removing strand-ambiguous SNPs (A/T and C/G)
+TPMI_filter_1 <- TPMI_filter %>%
+  filter(!((Allele1 == "A" & Allele2 == "T") |
+             (Allele1 == "T" & Allele2 == "A") |
+             (Allele1 == "C" & Allele2 == "G") |
+             (Allele1 == "G" & Allele2 == "C")))
+## syn_ID between the different datasets for metal analysis
+TPMI_filter_1$SYNC_ID <- paste(TPMI_filter_1$CHR,
+                             TPMI_filter_1$POS,
+                             pmin(TPMI_filter_1$Allele1, TPMI_filter_1$Allele2),
+                             pmax(TPMI_filter_1$Allele1, TPMI_filter_1$Allele2),sep = ":")
+colnames(TPMI_filter_1)
+TPMI_1=TPMI_filter_1 %>%
+  transmute(CHR  = CHR,
+            BP   = POS, SNP  = SYNC_ID, 
+            A1   = Allele2,
+            A2   = Allele1,
+            EAF = AF_Allele2,
+            BETA = BETA,
+            SE   = SE,
+            P    = p.value) %>%   # remove allele-mismatch rows
+  arrange(CHR, BP)
+View(head(TPMI_1))
+write.table(
+  TPMI_1,
+  file = "metal/data/step1/TPMI_saige.txt",
+  sep = "\t",
+  quote = FALSE,
+  row.names = FALSE)
+
+## dataset GP2 cross ancestry
+gp2_total=as.data.frame(fread("data/gp2_full/tmp_GP2_et_al_2025_PD_case_control_EUR_ALL_hg38.txt.gz"))
+gp2_total$A1=gp2_total$effect_allele
+gp2_total$A2=gp2_total$other_allele
+gp2_total$SYNC_ID  <- paste(gp2_total$chromosome, gp2_total$base_pair_position,
+                            pmin(gp2_total$A1, gp2_total$A2), 
+                            pmax(gp2_total$A1, gp2_total$A2), sep = ":")
+gp2_cross=gp2_total %>%
+  transmute(CHR  = chromosome,
+            BP   = base_pair_position, SNP  = SYNC_ID, 
+            A1   = A1,
+            A2   = A2,
+            BETA = beta,
+            SE   = standard_error,
+            P    = p_value) %>%   # remove allele-mismatch rows
+  arrange(CHR, BP)
+## removing strand-ambiguous SNPs (A/T and C/G)
+gp2_cross_1 <- gp2_cross %>%
+  filter(!((A1=="A" & A2=="T") |
+             (A1=="T" & A2=="A") |
+             (A1=="C" & A2=="G") |
+             (A1=="G" & A2=="C")))
+View(head(gp2_cross_1))
+write.table(
+  gp2_cross_1,
+  file = "metal/data/step2/gp2_full_metal.txt",
+  sep = "\t",
+  quote = FALSE,
+  row.names = FALSE)
+
+```
+
+Step 2: The code below reads in the METAL output (meta_eas), where the effect allele is Allele1. Variants were filtered by I² and required to be present in at least two of the three EAS datasets.
+
+```{r}
+meta_eas=as.data.frame(fread("metal/meta_eas/meta_eas1.tbl"))
+meta_eas$CHR= sub(":.*", "", meta_eas$MarkerName)
+meta_eas$BP <- as.numeric(sub("^[^:]+:([^:]+):.*", "\\1", meta_eas$MarkerName))
+meta_eas$Allele1 <- toupper(meta_eas$Allele1)
+meta_eas$Allele2 <- toupper(meta_eas$Allele2)
+meta_eas$CHR <- paste0("chr", meta_eas$CHR)
+meta_eas_filtered <- meta_eas[meta_eas$HetISq < 80, ]
+meta_eas_filtered_2 <- meta_eas_filtered %>%
+  dplyr::filter(nchar(gsub("\\?", "", Direction)) >= 2)
+
+```
+
+Step 2.1 QC: lambda_gc_for Meta_EAS and plot QQ plot
+
+```{r}
+chisq <- qchisq(1 - meta_eas_filtered_2$`P-value`, df = 1)
+lambda_gc <- median(chisq, na.rm = TRUE) / qchisq(0.5, df = 1)
+Ncase <- 3043+6724+5836
+Ncontrol <- 2782+24851+31480
+lambda1000 <- 1 + (lambda_gc - 1) * ((1/Ncase + 1/Ncontrol) / (1/1000 + 1/1000))
+lambda_gc
+lambda1000
+```
+
+```{r}
+
+p <- sort(meta_eas_filtered_2$P)
+exp <- -log10(ppoints(length(p)))
+obs <- -log10(p)
+df <- data.frame(exp, obs)
+ggplot(df, aes(exp, obs)) +
+  stat_bin2d(bins = 100) +
+  geom_abline(slope = 1, intercept = 0, color = "red") +
+  labs(x = "Expected -log10(P)", y = "Observed -log10(P)") +
+  theme_bw() +
+  theme(
+    panel.grid = element_blank(),        # remove grid ("grill")
+    panel.border = element_rect(color = "black", fill = NA, linewidth = 1)  # add border
+  )
+```
+
+Step 2.2. Format the summary statistics for ANNOVAR annotation by identifying the reference allele based on the hg38 genome build.
+
+```{r}
+ref_allele <- getSeq(BSgenome.Hsapiens.UCSC.hg38,
+                         names = meta_eas_filtered_2$CHR,
+                         start = meta_eas_filtered_2$BP,
+                         end = meta_eas_filtered_2$BP)
+
+meta_eas_filtered_2$ref=as.character(ref_allele)
+
+meta_eas_filtered_2$alt = ifelse(meta_eas_filtered_2$Allele2 == meta_eas_filtered_2$ref, meta_eas_filtered_2$Allele1,meta_eas_filtered_2$Allele2)  # if  A2 not the ref, then use A2 as alt
+View(head(meta_eas_filtered_2))
+
+meta_eas_annovar_input <- data.frame(
+  chr = meta_eas_filtered_2$CHR,
+  start = meta_eas_filtered_2$BP,
+  end = meta_eas_filtered_2$BP,
+  ref = meta_eas_filtered_2$ref,
+  alt = meta_eas_filtered_2$alt) 
+write.table(meta_eas_annovar_input,"annovar/meta_eas_avinput",
+            quote = FALSE,sep = "\t",row.names = FALSE,
+            col.names = FALSE)
+```
+
+```{bash}
+ANNOVAR=~/DATA/DATA_1/app/annovar.latest/annovar
+INPUT=annovar/meta_eas_avinput
+OUT=annoted_meta_eas
+
+# Run ANNOVAR
+perl ${ANNOVAR}/table_annovar.pl ${INPUT} ${ANNOVAR}/humandb/ \
+  -buildver hg38 \
+  -out ${OUT} \
+  -remove \
+  -protocol refGene,avsnp150 \
+  -operation g,f \
+  -nastring .
+```
+
+Step 2.3. Read in the ANNOVAR-annotated file and prepare the input file for clumping.
+
+```{r}
+
+meta_eas_anno=as.data.frame(fread("annoted_meta_eas.hg38_multianno.txt"))
+meta_eas_filtered_3=cbind(meta_eas_filtered_2,meta_eas_anno)
+colnames(meta_eas_filtered_3)
+meta_eas_clump_input <- meta_eas_filtered_3[, c("avsnp150", "P-value")]
+colnames(meta_eas_clump_input) <- c("SNP", "P")
+write.table(
+  meta_eas_clump_input,
+  "eas_clump_input.txt",
+  row.names = FALSE,
+  col.names = TRUE,
+  quote = FALSE,
+  sep = "\t")
+
+```
+
+Step 2.4: LD Clumping to Define Independent Loci
+
+To retain novel loci that are suggestive in the Meta_EAS analysis, we performed clumping using multiple significance thresholds: genome-wide significance (P < 5×10⁻⁸), suggestive significance (P < 5×10⁻⁶), and a more relaxed threshold (P < 1×10⁻⁴).
+
+We performed LD clumping using PLINK to identify independent association signals based on an East Asian reference panel. Clumping was conducted under multiple significance thresholds to capture both genome-wide significant and suggestive loci.
+
+```{sh}
+
+# 1) Genome-wide significant loci
+# Index SNPs: P < 5e-8
+# Secondary SNPs: P < 1e-4
+plink --bfile clumping/ref/all_hg38_EAS_plink \
+  --clump clumping/meta_eas/eas_clump_input.txt \
+  --clump-snp-field SNP \
+  --clump-field P \
+  --clump-p1 5e-8 \
+  --clump-p2 1e-4 \
+  --clump-r2 0.6 \
+  --clump-kb 250 \
+  --out clumping/meta_eas/meta_eas_clump_locus
+
+# 2) Suggestive loci (more relaxed threshold)
+# Index SNPs: P < 5e-6
+# Secondary SNPs: P < 1e-4
+plink --bfile clumping/ref/all_hg38_EAS_plink \
+  --clump clumping/meta_eas/eas_clump_input.txt \
+  --clump-snp-field SNP \
+  --clump-field P \
+  --clump-p1 5e-6 \
+  --clump-p2 1e-4 \
+  --clump-r2 0.6 \
+  --clump-kb 250 \
+  --out clumping/meta_eas/meta_eas_clump_locus_5e6
+
+# 3) Exploratory loci (very relaxed threshold)
+# Index SNPs: P < 1e-4
+# Secondary SNPs: P < 1e-4
+
+plink --bfile clumping/ref/all_hg38_EAS_plink \
+  --clump clumping/meta_eas/eas_clump_input.txt \
+  --clump-snp-field SNP \
+  --clump-field P \
+  --clump-p1 1e-4 \
+  --clump-p2 1e-4 \
+  --clump-r2 0.6 \
+  --clump-kb 250 \
+  --out clumping/meta_eas/meta_eas_clump_locus_1e4
+```
+
+Step 2.5 checking whether the identfied loci is novel
+
+Step 2.5.1 identify the known loci from previous publication
+
+```{r}
+# Leonard HL 2025
+GP2_HL=read_excel("processed_GP2_HL.xlsx")
+
+# Kim, J J 2023
+kim=read_excel("processed_kim.xlsx")
+
+# Foo, J 2020
+jianee=read_excel("processed_jianee.xlsx")
+
+# Nalls, M A 2019
+nalls_2019=read_excel("processed_Nalls_2019.xlsx")
+tw=read_excel("processed_tw_tmpi.xlsx")
+
+##identify novel ones
+
+known_kim <- as.data.frame(kim)
+known_jianee <- as.data.frame(jianee)
+
+## import chain file
+chain <- import.chain("hg19ToHg38.over.chain")
+liftover_interval_to_hg38 <- function(df, chr_col, start_col, end_col, chain) {
+  
+  df2 <- df
+  
+  chr_vec <- as.character(df2[[chr_col]])
+  chr_vec <- gsub("^chr", "", chr_vec)
+  chr_vec <- paste0("chr", chr_vec)
+  
+  start_vec <- as.numeric(df2[[start_col]])
+  end_vec <- as.numeric(df2[[end_col]])
+  
+  gr <- GRanges(
+    seqnames = chr_vec,
+    ranges = IRanges(start = start_vec, end = end_vec)
+  )
+  
+  lifted <- liftOver(gr, chain)
+  
+  df2$CHR_hg38 <- NA
+  df2$Locus_start_hg38 <- NA
+  df2$Locus_end_hg38 <- NA
+  
+  for (i in seq_along(lifted)) {
+    x <- lifted[[i]]
+    
+    if (length(x) > 0) {
+      chr_out <- unique(as.character(seqnames(x)))
+      
+      ## keep only if mapped to one chromosome
+      if (length(chr_out) == 1) {
+        df2$CHR_hg38[i] <- gsub("^chr", "", chr_out[1])
+        df2$Locus_start_hg38[i] <- min(start(x))
+        df2$Locus_end_hg38[i] <- max(end(x))
+      }
+    }
+  }
+  
+  return(df2)
+}
+
+############################################
+## function 2: liftover point SNP table
+############################################
+liftover_point_to_hg38 <- function(df, chr_col = "CHR", bp_col = "BP", chain) {
+  
+  df2 <- df
+  
+  chr_vec <- as.character(df2[[chr_col]])
+  chr_vec <- gsub("^chr", "", chr_vec)
+  chr_vec <- paste0("chr", chr_vec)
+  
+  bp_vec <- as.numeric(df2[[bp_col]])
+  
+  gr <- GRanges(
+    seqnames = chr_vec,
+    ranges = IRanges(start = bp_vec, end = bp_vec)
+  )
+  
+  lifted <- liftOver(gr, chain)
+  map_n <- elementNROWS(lifted)
+  
+  df2$CHR_hg38 <- NA
+  df2$BP_hg38 <- NA
+  
+  idx_ok <- which(map_n == 1)
+  
+  if (length(idx_ok) > 0) {
+    lifted_ok <- unlist(lifted[idx_ok])
+    df2$CHR_hg38[idx_ok] <- gsub("^chr", "", as.character(seqnames(lifted_ok)))
+    df2$BP_hg38[idx_ok] <- start(lifted_ok)
+  }
+  
+  return(df2)
+}
+
+############################################
+## run liftover
+############################################
+known_kim_hg38 <- liftover_interval_to_hg38(
+  known_kim,
+  chr_col = "CHR",
+  start_col = "Locus start",
+  end_col = "Locus end",
+  chain = chain
+)
+
+known_jianee_hg38 <- liftover_point_to_hg38(
+  known_jianee,
+  chr_col = "CHR",
+  bp_col = "BP",
+  chain = chain
+)
+
+known_kim_hg38_clean <- known_kim_hg38[!is.na(known_kim_hg38$Locus_start_hg38), ]
+View(known_kim_hg38_clean)
+
+known_kim_hg38_clean=known_kim_hg38_clean[,c(6,7,8,4)]
+View(known_kim_hg38_clean)
+##
+known_jianee_hg38_clean <- known_jianee_hg38[!is.na(known_jianee_hg38$BP_hg38), ]
+View(known_jianee_hg38_clean)
+known_jianee_hg38_clean=known_jianee_hg38_clean[,c(4,5,3)]
+known_GP2_HL <- as.data.frame(GP2_HL)
+known_tw <- as.data.frame(tw)
+known_nall <- as.data.frame(nalls_2019)
+
+make_locus <- function(df, chr_col, bp_col, source_name, window = 250000) {
+  data.frame(
+    CHR = gsub("^chr", "", as.character(df[[chr_col]])),
+    start = as.numeric(df[[bp_col]]) - window,
+    end   = as.numeric(df[[bp_col]]) + window,
+    source = source_name,
+    stringsAsFactors = FALSE
+  )
+}
+colnames(known_GP2_HL)
+colnames(known_jianee_hg38_clean)=colnames(known_GP2_HL)
+
+known_GP2_HL$BP <- as.numeric(as.character(known_GP2_HL$BP))
+window <- 250000
+
+## function: convert lead SNP position to locus window
+make_locus <- function(df, chr_col, bp_col, source_name) {
+  data.frame(
+    CHR = as.character(df[[chr_col]]),
+    start = as.numeric(df[[bp_col]]) - window,
+    end = as.numeric(df[[bp_col]]) + window,
+    source = source_name,
+    stringsAsFactors = FALSE
+  )
+}
+locus_GP2 <- make_locus(
+  known_GP2_HL,
+  "CHR",
+  "BP",
+  "GP2_HL"
+)
+locus_jianee <- make_locus(known_jianee_hg38_clean, "CHR", "BP","Jianee")
+locus_nalls  <- make_locus(known_nall, "CHR", "BP","Nalls_2019")
+locus_tw     <- make_locus(known_tw, "CHR", "BP","TW_TPMI")
+## make known loci from lead SNP studies
+
+
+## kim already has locus start/end in first 3 columns
+locus_kim <- data.frame(
+  CHR = known_kim_hg38_clean$CHR_hg38,
+  start = known_kim_hg38_clean$Locus_start_hg38,
+  end = known_kim_hg38_clean$Locus_end_hg38,
+  source = "Kim",
+  stringsAsFactors = FALSE
+)
+
+## combine all known loci
+known_loci <- rbind(
+  locus_GP2,
+  locus_jianee,
+  locus_nalls,
+  locus_tw,
+  locus_kim
+)
+View(known_loci)
+## clean chromosome format
+known_loci$CHR <- gsub("^chr", "", known_loci$CHR)
+known_loci$start <- pmax(known_loci$start, 0)
+known_loci$end <- as.numeric(known_loci$end)
+
+```
+
+Step 2.5. Read in the clumping results: meta_eas_clum represents genome-wide significant loci, and meta_eas_clum_6 represents suggestive loci.check whther the identified loci within the known loci from previous publication
+
+
+```{r}
+
+library(data.table)
+
+meta_eas_clum   <- as.data.frame(fread("meta_eas_clump_locus.clumped"))
+meta_eas_clum_6 <- as.data.frame(fread("meta_eas_clump_locus_5e6.clumped"))
+meta_eas_clum_4 <- as.data.frame(fread("meta_eas_clump_locus_1e4.clumped"))
+
+find_locus_info <- function(chr, bp, loci) {
+  hit <- loci[loci$CHR == chr & loci$start <= bp & loci$end >= bp, ]
+
+  if (nrow(hit) == 0) {
+    return(c(
+      known_source = NA,
+      known_start  = NA,
+      known_end    = NA
+    ))
+  } else {
+    return(c(
+      known_source = paste(unique(hit$source), collapse = ";"),
+      known_start  = paste(hit$start, collapse = ";"),
+      known_end    = paste(hit$end, collapse = ";")
+    ))
+  }
+}
+
+add_known_locus_info <- function(clump_df, known_loci) {
+
+  locus_info <- t(mapply(
+    find_locus_info,
+    clump_df$CHR,
+    clump_df$BP,
+    MoreArgs = list(loci = known_loci)
+  ))
+
+  locus_info <- as.data.frame(locus_info, stringsAsFactors = FALSE)
+
+  clump_df$known_source <- locus_info$known_source
+  clump_df$known_start  <- locus_info$known_start
+  clump_df$known_end    <- locus_info$known_end
+
+  # TRUE if SNP falls in known locus, FALSE if novel
+  clump_df$known_locus <- ifelse(
+    is.na(clump_df$known_source),
+    "FALSE",
+    "TRUE"
+  )
+
+  return(clump_df)
+}
+
+meta_eas_clum   <- add_known_locus_info(meta_eas_clum, known_loci)
+meta_eas_clum_6 <- add_known_locus_info(meta_eas_clum_6, known_loci)
+meta_eas_clum_4 <- add_known_locus_info(meta_eas_clum_4, known_loci)
+
+```
+
+Step 2.4. save the summary data for Meta_eas
+
+```{r}
+
+meta_eas_filtered_4=meta_eas_filtered_3[,c(1:11,26)]
+meta_eas_filtered_5 <- meta_eas_filtered_4[
+  order(meta_eas_filtered_4$MarkerName),
+]
+
+fwrite(meta_eas_filtered_5,
+       file = "meta_eas.txt.gz",
+       sep = "\t")
+
+```
+
+Step 3. 2nd Meta with gp2_total
+```{r}
+
+meta_combined=as.data.frame(fread("combined_METAL_eas_total1.tbl"))
+meta_combined$CHR= sub(":.*", "", meta_combined$MarkerName)
+meta_combined$BP <- as.numeric(sub("^[^:]+:([^:]+):.*", "\\1", meta_combined$MarkerName))
+meta_combined$Allele1 <- toupper(meta_combined$Allele1)
+meta_combined$Allele2 <- toupper(meta_combined$Allele2)
+meta_combined$CHR <- paste0("chr", meta_combined$CHR)
+meta_combined_filtered <- meta_combined[meta_combined$HetISq < 80, ]
+meta_combined_filtered_2 <- meta_combined_filtered %>%
+  dplyr::filter(nchar(gsub("\\?", "", Direction)) >= 2)
+
+```
+
+Step 3.1 annotate using annovar, need to find the ref accourding the hg38
+```{r}
+ref_allele <- getSeq(BSgenome.Hsapiens.UCSC.hg38,
+                     names = meta_combined_filtered_2$CHR,
+                     start = meta_combined_filtered_2$BP,
+                     end = meta_combined_filtered_2$BP)
+
+meta_combined_filtered_2$ref=as.character(ref_allele)
+# if  A2 not the ref, then use A2 as alt
+meta_combined_filtered_2$alt = ifelse(meta_combined_filtered_2$Allele2 == meta_combined_filtered_2$ref, meta_combined_filtered_2$Allele1,  meta_combined_filtered_2$Allele2)  
+
+meta_combined_annovar_input <- data.frame(
+  chr = meta_combined_filtered_2$CHR,
+  start = meta_combined_filtered_2$BP,
+  end = meta_combined_filtered_2$BP,
+  ref = meta_combined_filtered_2$ref,
+  alt = meta_combined_filtered_2$alt)  # A1 is alt
+write.table(meta_combined_annovar_input,"meta_combined_avinput",
+            quote = FALSE,sep = "\t",row.names = FALSE,
+            col.names = FALSE)
+```
+
+```{bash}
+
+ANNOVAR=~/DATA/app/annovar.latest/annovar
+INPUT=annovar/meta_combined_avinput
+OUT=annoted_meta_combined
+
+# Run ANNOVAR
+perl ${ANNOVAR}/table_annovar.pl ${INPUT} ${ANNOVAR}/humandb/ \
+  -buildver hg38 \
+  -out ${OUT} \
+  -remove \
+  -protocol refGene,avsnp150 \
+  -operation g,f \
+  -nastring .
+```
+
+Step 3.2. clumpling
+
+```{r}
+meta_combined_anno=as.data.frame(fread("annovar/annoted_meta_combined.hg38_multianno.txt"))
+meta_combined_filtered_3=cbind(meta_combined_filtered_2,meta_combined_anno)
+meta_combined_clump_input <- meta_combined_filtered_3[, c("avsnp150", "P-value")]
+colnames(meta_combined_clump_input) <- c("SNP", "P")
+write.table(
+  meta_combined_clump_input,
+  "meta_combined_clump_input.txt",
+  row.names = FALSE,
+  col.names = TRUE,
+  quote = FALSE,
+  sep = "\t")
+```
+
+```{bash}
+plink --bfile clumping/ref/all_hg38_EAS_plink \
+  --clump clumping/meta_combined/meta_combined_clump_input.txt \
+  --clump-snp-field SNP \
+  --clump-field P \
+  --clump-p1 5e-8 \
+  --clump-p2 1e-4 \
+  --clump-r2 0.6 \
+  --clump-kb 250 \
+  --out clumping/meta_combined/meta_combined_clump_input
+```
+
+Step 3.3 extract the novle loci form meta_Combined
+
+```{r}
+meta_combined_clum=as.data.frame(fread("clumping/meta_combined/meta_combined_clump_input.clumped"))
+locus_combined_info <- t(mapply(
+  find_locus_info,
+  meta_combined_clum$CHR,
+  meta_combined_clum$BP,
+  MoreArgs = list(loci = known_loci)
+))
+locus_combined_info <- as.data.frame(locus_combined_info, stringsAsFactors = FALSE)
+
+## add columns back to meta_eas_filtered
+meta_combined_clum$known_source <- locus_combined_info$known_source
+meta_combined_clum$known_start <- locus_combined_info$known_start
+meta_combined_clum$known_end <- locus_combined_info$known_end
+meta_combined_clum$known_locus <- ifelse(
+  is.na(meta_combined_clum$known_source),
+  "FALSE",
+  "TRUE"
+)
+
+meta_combined_clum_novel=subset(meta_combined_clum,meta_combined_clum$known_locus == "FALSE")
+
+```
+
+Step 3.4. check the loci in meta_combined_clum_novel, which also signficant for Meta_EAS
+
+```{r}
+clump1 <- meta_eas_clum_4[, c("CHR", "SNP", "BP", "P")]
+clump2 <- meta_combined_clum_novel[, c("CHR", "SNP", "BP", "P")]
+overlap <- inner_join(clump1, clump2, by = "CHR", suffix = c("_1", "_2")) %>%
+  dplyr::filter(abs(BP_1 - BP_2) <= 250000)
+meta_eas_clum_4_real=subset(meta_eas_clum_4,meta_eas_clum_4$SNP %in% overlap$SNP_1 &
+                              meta_eas_clum_4$known_locus == "FALSE" )
+View(meta_eas_clum_4_real)
+overlap_1=subset(overlap,overlap$SNP_1 %in% meta_eas_clum_4_real$SNP)
+
+```
+
+Step 3.5. caluctate LD for the lead SNP in Meta_combine and Meta_EAS
+
+```{r}
+SNP_List=unique(c(overlap_1$SNP_1,overlap_1$SNP_2))
+write.table(
+  SNP_List,
+  file = "SNP_List_for_LD.txt",
+  quote = FALSE,
+  row.names = FALSE,
+  col.names = FALSE
+)
+```
+```{bash}
+    plink \
+  --bfile clumping/ref/all_hg38_EAS_plink \
+  --extract SNP_List_for_LD.txt \
+  --r2 \
+  --ld-window 99999 \
+  --ld-window-kb 10000 \
+  --ld-window-r2 0 \
+  --allow-extra-chr \
+  --out SNP_LD
+  
+```
+
+Step 3.6. only keep the loci which in the same LD block in meta_combined lead SNP within EAS population
+
+```{r}
+
+LD_matrix=as.data.frame(fread("SNP_LD.ld"))
+LD_matrix_1=subset(LD_matrix,LD_matrix$R2>0.6)
+result_eas_snp=subset(meta_eas_filtered_3,meta_eas_filtered_3$avsnp150 %in% c(LD_matrix_1$SNP_A,LD_matrix_1$SNP_B))
+
+```
+
+Step 3.7.Comparison of lead SNPs for the two novel loci between meta_EAS and meta_Combined
+
+```{r}
+
+snps <- c("rs72492267","rs4877149","rs10780320","rs11751333")
+
+meta_eas_filtered_3_select <- meta_eas_filtered_3 %>%
+  dplyr::filter(avsnp150 %in% snps)
+
+meta_combined_filtered_2_select <- meta_combined_filtered_3 %>%
+  dplyr::filter(avsnp150 %in% snps)
+
+sf5 <- left_join(meta_combined_filtered_2_select,
+                 meta_eas_filtered_3_select,
+                 by = "avsnp150")
+```
+
+Step 3.8 Manhattan plots for Meta_EAS and Meta_Combined
+
+```{r}
+## manhattan_plot for Meta_EAS
+meta_eas_filtered_3$CHR <- gsub("^chr", "", meta_eas_filtered_3$CHR)
+df_eas <- meta_eas_filtered_3 %>%
+  dplyr::mutate(
+    CHR = as.numeric(CHR),
+    POS = as.numeric(BP),
+    P   = as.numeric(.data[["P-value"]])
+  ) %>%
+  dplyr::filter(
+    !is.na(CHR) & P < 0.01
+  ) %>%
+  dplyr::arrange(CHR, POS)
+
+View(df_eas)
+
+# Chromosome lengths
+#-----------------------------
+chr_len <- df_eas %>%
+  group_by(CHR) %>%
+  summarise(chr_len = max(POS, na.rm = TRUE), .groups = "drop") %>%
+  arrange(CHR) %>%
+  mutate(tot = cumsum(chr_len) - chr_len)
+
+#-----------------------------
+# Add cumulative position
+#-----------------------------
+df_eas <- df_eas %>%
+  left_join(chr_len, by = "CHR") %>%
+  mutate(cumBP = POS + tot)
+
+#-----------------------------
+# Axis positions
+#-----------------------------
+axis_set <- df_eas %>%
+  group_by(CHR) %>%
+  summarise(center = (min(cumBP) + max(cumBP)) / 2, .groups = "drop")
+
+# alternating chromosome colors
+df_eas$color_chr <- factor(df_eas$CHR %% 2)
+
+df_label <- df_eas %>%
+  dplyr::filter(P < 5e-6) %>%
+  dplyr::group_by(CHR) %>%
+  dplyr::slice_min(order_by = P, n = 1, with_ties = FALSE) %>%
+  dplyr::ungroup()
+View(df_label)
+
+df_label_1 <- subset(df_eas, df_eas$avsnp150 %in% c("rs72492267","rs4877149"))
+View(df_label_1)
+
+df_label_f=rbind(df_label,df_label_1)
+
+meta_eas_clum_4_novel=subset(meta_eas_clum_4,meta_eas_clum_4$known_locus == "FALSE")
+meta_eas_clum_4_known=subset(meta_eas_clum_4,meta_eas_clum_4$known_locus == "TRUE")
+
+df_label_f$status <- ifelse(
+  df_label_f$avsnp150 %in% meta_eas_clum_4_novel$SNP,
+  "novel",
+  ifelse(
+    df_label_f$avsnp150 %in% meta_eas_clum_4_known$SNP,
+    "known",
+    NA
+  )
+)
+
+df_label_f$clean_gene <- sub(",.*", "", df_label_f$Gene.refGene)
+p <- ggplot(df_eas, aes(x = cumBP, y = -log10(P))) +
+  geom_point(
+    aes(color = color_chr),
+    size = 1,
+    alpha = 0.7
+  ) +
+  
+  geom_point(
+    data = df_label_f %>% dplyr::filter(status == "known"),
+    aes(x = cumBP, y = -log10(P)),
+    color = "black",
+    size = 2.2,
+    alpha = 1,
+    inherit.aes = FALSE
+  ) +
+  
+  geom_point(
+    data = df_label_f %>% dplyr::filter(status == "novel"),
+    aes(x = cumBP, y = -log10(P)),
+    color = "red",
+    size = 2.2,
+    alpha = 1,
+    inherit.aes = FALSE
+  ) +
+  
+  geom_text(
+    data = df_label_f %>% dplyr::filter(status == "known"),
+    aes(x = cumBP, y = -log10(P), label = clean_gene),
+    color = "black",
+    vjust = -1,
+    size = 2.5,
+    inherit.aes = FALSE
+  ) +
+  
+  geom_text(
+    data = df_label_f %>% dplyr::filter(status == "novel"),
+    aes(x = cumBP, y = -log10(P), label = clean_gene),
+    color = "red",
+    vjust = -1,
+    size = 2.5,
+    inherit.aes = FALSE
+  ) +
+  
+  geom_hline(yintercept = -log10(5e-8), linetype = "dashed") +
+  geom_hline(yintercept = -log10(5e-6), linetype = "dotted", color = "black") +
+  geom_hline(yintercept = -log10(1e-4), linetype = "dotted", color = "black") +
+  
+  scale_color_manual(values = c("darkgrey", "lightgrey")) +
+  
+  scale_x_continuous(
+    breaks = axis_set$center,
+    labels = axis_set$CHR
+  ) +
+  
+  labs(
+    x = "Chromosome",
+    y = expression(-log[10](P))
+  ) +
+  
+  theme_bw() +
+  theme(
+    legend.position = "none",
+    panel.grid = element_blank(),
+    panel.border = element_rect(color = "black", fill = NA),
+    axis.text.x = element_text(angle = 0, hjust = 0.5)
+  )
+
+print(p)
+
+## manhattan_plot for Meta_combined
+
+meta_combined_filtered_3$CHR <- gsub("^chr", "", meta_combined_filtered_3$CHR)
+df <- meta_combined_filtered_3 %>%
+  dplyr::mutate(
+    CHR = as.numeric(CHR),
+    POS = as.numeric(BP),
+    P   = as.numeric(.data[["P-value"]])
+  ) %>%
+  dplyr::filter(
+    !is.na(CHR) & P < 0.01
+  ) %>%
+  dplyr::arrange(CHR, POS)
+
+View(df)
+
+# Chromosome lengths
+#-----------------------------
+chr_len <- df %>%
+  group_by(CHR) %>%
+  summarise(chr_len = max(POS, na.rm = TRUE), .groups = "drop") %>%
+  arrange(CHR) %>%
+  mutate(tot = cumsum(chr_len) - chr_len)
+
+#-----------------------------
+# Add cumulative position
+#-----------------------------
+df<- df %>%
+  left_join(chr_len, by = "CHR") %>%
+  mutate(cumBP = POS + tot)
+
+#-----------------------------
+# Axis positions
+#-----------------------------
+axis_set <- df %>%
+  group_by(CHR) %>%
+  summarise(center = (min(cumBP) + max(cumBP)) / 2, .groups = "drop")
+
+# alternating chromosome colors
+df$color_chr <- factor(df$CHR %% 2)
+
+library(dplyr)
+
+df_label <- df %>%
+  dplyr::filter(P < 5e-8) %>%
+  group_by(CHR) %>%
+  slice_min(order_by = P, n = 1, with_ties = FALSE) %>%
+  ungroup()
+df_label_1 <- subset(df, df$avsnp150 %in% c("rs2807305","rs11751333"))
+View(df_label_1)
+library(dplyr)
+library(tidyr)
+library(stringr)
+df_label_f=rbind(df_label,df_label_1)
+View(df_label_f)
+meta_combined_clum_novel=subset(meta_combined_clum,meta_combined_clum$known_locus == "FALSE")
+meta_combined_clum_known=subset(meta_combined_clum,meta_combined_clum$known_locus == "TRUE")
+View(meta_combined_clum_novel)
+df_label_f$status <- ifelse(
+  df_label_f$avsnp150 %in% meta_combined_clum_novel$SNP,
+  "novel",
+  ifelse(
+    df_label_f$avsnp150 %in% meta_combined_clum_known$SNP,
+    "known",
+    NA
+  )
+)
+df_label_f$clean_gene <- sub(",.*", "", df_label_f$Gene.refGene)
+library(ggplot2)
+p <- ggplot(df, aes(x = cumBP, y = -log10(P))) +
+  # background SNPs
+  geom_point(
+    data = df,
+    aes(color = color_chr),
+    size = 1,
+    alpha = 0.7
+  ) +
+  
+  # highlight known SNPs
+  geom_point(
+    data = df_label_f %>% dplyr::filter(status == "known"),
+    aes(x = cumBP, y = -log10(P)),
+    color = "black",
+    size = 2.2,
+    alpha = 1,
+    inherit.aes = FALSE
+  ) +
+  
+  # highlight novel SNPs
+  geom_point(
+    data = df_label_f %>% dplyr::filter(status == "novel"),
+    aes(x = cumBP, y = -log10(P)),
+    color = "red",
+    size = 2.2,
+    alpha = 1,
+    inherit.aes = FALSE
+  ) +
+  
+  # labels for known
+  geom_text(
+    data = df_label_f %>% dplyr::filter(status == "known"),
+    aes(x = cumBP, y = -log10(P), label = `Gene.refGene`),
+    color = "black",
+    vjust = -1,
+    size = 2.5,
+    inherit.aes = FALSE
+  ) +
+  
+  # labels for novel
+  geom_text(
+    data = df_label_f %>% dplyr::filter(status == "novel"),
+    aes(x = cumBP, y = -log10(P), label = `Gene.refGene`),
+    color = "red",
+    vjust = -1,
+    size = 2.5,
+    inherit.aes = FALSE
+  ) +
+  
+  # significance lines
+  geom_hline(yintercept = -log10(5e-8), linetype = "dashed") +
+  geom_hline(yintercept = -log10(1e-4), linetype = "dotted", color = "black") +
+  
+  # chromosome colors
+  scale_color_manual(values = c("darkgrey", "lightgrey")) +
+  
+  scale_x_continuous(
+    breaks = axis_set$center,
+    labels = axis_set$CHR
+  ) +
+  
+  labs(
+    x = "Chromosome",
+    y = expression(-log[10](P))
+  ) +
+  
+  theme_bw() +
+  theme(
+    legend.position = "none",
+    panel.grid = element_blank(),
+    panel.border = element_rect(color = "black", fill = NA),
+    axis.text.x = element_text(angle = 0, hjust = 0.5)
+  )
+
+print(p)
+```
+
+Step 3.7. locuszoomr plot for the two novel loci
+
+```{r}
+
+chr_target <- 6
+center_pos <- 29800360
+window_bp  <- 250000 
+
+start_pos <- center_pos - window_bp
+end_pos   <- center_pos + window_bp
+
+# optional: avoid negative positions
+start_pos <- max(1, start_pos)
+
+lead_snp <- df %>%
+  dplyr::filter(CHR == chr_target &
+                  BP >= start_pos &
+                  BP <= end_pos) %>%
+  dplyr::slice_min(order_by = P, n = 1, with_ties = FALSE)
+lead_snp$avsnp150
+loc <- locus(
+  data = as.data.frame(df),
+  seqname = chr_target,
+  xrange = c(start_pos, end_pos),
+  ens_db = EnsDb.Hsapiens.v86,
+  chrom = "CHR",
+  pos = "BP",
+  p = "P",
+  labs = "avsnp150",
+  index_snp = lead_snp$avsnp150
+)
+
+loc <- link_LD(loc, pop = "EAS",token = "**********")
+locus_plot(loc)
+
+chr_target <- 9
+center_pos <- 79692486
+window_bp  <- 500000  
+
+start_pos <- center_pos - window_bp
+end_pos   <- center_pos + window_bp
+
+# optional: avoid negative positions
+start_pos <- max(1, start_pos)
+
+lead_snp <- df %>%
+  dplyr::filter(CHR == chr_target &
+                  BP >= start_pos &
+                  BP <= end_pos) %>%
+  dplyr::slice_min(order_by = P, n = 1, with_ties = FALSE)
+df$CHR <- as.character(df$CHR)
+loc <- locus(
+  data = as.data.frame(df),
+  seqname = chr_target,
+  xrange = c(start_pos, end_pos),
+  ens_db = EnsDb.Hsapiens.v86,
+  chrom = df$CHR,
+  pos = "BP",
+  p = "P",
+  labs = "avsnp150",
+  index_snp = lead_snp$avsnp150
+)
+
+loc <- link_LD(loc, pop = "EAS",token = "***********")
+locus_plot(loc)
+
+```
+
+Step 4.clinical
+
+```{r}
+clinical=fread("clinical/master_key_release11_final_vwb.csv")
+extend=fread("clinical/r11_extended_clinical_data.csv")
+sample_list=fread("clinical/sample_list.txt",header= F)
+
+clinical_1=subset(clinical,clinical$FID %in%  sample_list$V2)
+library(dplyr)
+df_demo <- clinical_1 %>%
+  select(
+    phenotype=baseline_GP2_phenotype,
+    sex = biological_sex_for_qc,
+    age_sample = age_at_sample_collection,
+    age_onset = age_of_onset,
+    age_diagnosis = age_at_diagnosis,
+    race = nba_label,
+    region = region_for_qc,
+    family_history = family_history_for_qc
+  )
+
+df_demo$phenotype <- as.factor(df_demo$phenotype)
+# Total N per group
+n_table <- df_demo %>%
+  group_by(phenotype) %>%
+  summarise(N = n())
+
+# Continuous variables (mean ± SD)
+cont_table <- df_demo %>%
+  group_by(phenotype) %>%
+  summarise(
+    Age_sample = sprintf("%.1f ± %.1f",
+                         mean(age_sample, na.rm = TRUE),
+                         sd(age_sample, na.rm = TRUE)),
+    
+    Age_onset = sprintf("%.1f ± %.1f",
+                        mean(age_onset, na.rm = TRUE),
+                        sd(age_onset, na.rm = TRUE))
+  )
+
+# Categorical (n %)
+cat_table <- df_demo %>%
+  group_by(phenotype) %>%
+  summarise(
+    Male = sprintf("%d (%.1f%%)",
+                   sum(sex == "Male", na.rm = TRUE),
+                   100 * mean(sex == "Male", na.rm = TRUE)),
+    
+    Female = sprintf("%d (%.1f%%)",
+                     sum(sex == "Female", na.rm = TRUE),
+                     100 * mean(sex == "Female", na.rm = TRUE)),
+    
+    Family_history = sprintf("%d (%.1f%%)",
+                             sum(family_history == "Yes", na.rm = TRUE),
+                             100 * mean(family_history == "Yes", na.rm = TRUE))
+  )
+
+# Merge all
+table1 <- n_table %>%
+  left_join(cont_table, by = "phenotype") %>%
+  left_join(cat_table, by = "phenotype")
+View(table1)
+library(openxlsx)
+# write table
+write.xlsx(
+  table1,
+  file = "Table1_Demographics.xlsx",
+  rowNames = FALSE)
+```
+
+step.5 Biological Annotation using FUMA
+
+```{r}
+
+meta_eas_fuma <- meta_eas_filtered_3[, c("avsnp150","Allele1", "Allele2", "P-value", "Effect","StdErr")]
+colnames(meta_eas_fuma) <- c("SNP","A1","A2","P","BETA","SE")
+meta_eas_fuma_1=meta_eas_fuma[complete.cases(meta_eas_fuma),]
+library(data.table)
+fwrite(
+  meta_eas_fuma_1,
+  'fuma/meta_EAS_fuma.txt.gz',
+  sep = '\t',
+  quote=F,
+  na='NA'
+)
+
+```
+
+step.6 Calculate LD r² between the identified SNP (rs1388594) and known LRRK2 SNPs
+
+```{r}
+
+LRRK2 <- c("rs1388594",
+  "rs34637584", "rs34778348", "rs33949390",
+  "rs33939927", "rs34995376", "rs35870237",
+  "rs35801418", "rs7416368",  "rs35303786",
+  "rs34594498",
+  "rs33995883", "rs7133914",  "rs7308720"
+)
+
+write.table(
+  LRRK2,
+  file = "clumping/LRRK2_LD.txt",
+  quote = FALSE,
+  row.names = FALSE,
+  col.names = FALSE
+)
+
+```
+```{bash}
+plink \
+  --bfile clumping/ref/all_hg38_EAS_plink \
+  --extract clumping/LRRK2_LD.txt \
+  --r2 \
+  --ld-window 99999 \
+  --ld-window-kb 10000 \
+  --ld-window-r2 0 \
+  --allow-extra-chr \
+  --out LRRK2_LD
+  
+```
+
+Add a new chunk by clicking the *Insert Chunk* button on the toolbar or by pressing *Ctrl+Alt+I*.
+
+When you save the notebook, an HTML file containing the code and output will be saved alongside it (click the *Preview* button or press *Ctrl+Shift+K* to preview the HTML file).
+
+The preview shows you a rendered HTML copy of the contents of the editor. Consequently, unlike *Knit*, *Preview* does not run any R code chunks. Instead, the output of the chunk when it was last run in the editor is displayed.
